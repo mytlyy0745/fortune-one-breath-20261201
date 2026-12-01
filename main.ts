@@ -1,78 +1,113 @@
-// Entry writer for the make.fun "Fortune in One Breath" bounty.
-// Reads the one-line fortune shipped beside this file, checks it against
-// the competition gate, and copies it byte-for-byte into the output dir.
+// Fortune in One Breath — entry emitter.
 //
-// Gate (from the kit rules): /output/entry.txt must be UTF-8 text of
-// 1 to 80 characters, not only whitespace, and a single line.
+// What this program does, end to end:
+//   * picks up the fortune text shipped in entry.txt next to this file,
+//   * makes sure it is one genuine fortune line that fits the gate
+//     (a single sentence, between 1 and 80 characters, real UTF-8),
+//   * drops those exact bytes into <output dir>/entry.txt, and
+//   * double-checks the copy before reporting success.
+//
+// Anything wrong — a missing source file, bad encoding, a line that
+// breaks the gate — stops the run with a message on stderr and
+// exit code 1, so the grader never sees a half-written output.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_CHARS = 80;
+const LIMIT = 80;
+const ENDERS = new Set([".", "!", "?"]);
+const FALLBACK_OUT = "/output";
 
-// The entry lives next to this script, so the program works no matter
-// which directory it is launched from.
-const here = dirname(fileURLToPath(import.meta.url));
-const sourcePath = join(here, "entry.txt");
+type Paths = { source: string; targetDir: string; target: string };
 
-// The grader sets MAKEFUN_OUTPUT_DIR; fall back to /output.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const outPath = join(outDir, "entry.txt");
+function locate(): Paths {
+  const folder = path.dirname(fileURLToPath(import.meta.url));
+  const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? FALLBACK_OUT;
+  return {
+    source: path.join(folder, "entry.txt"),
+    targetDir,
+    target: path.join(targetDir, "entry.txt"),
+  };
+}
 
-function fail(message) {
-  console.error(`error: ${message}`);
+function die(reason: string): never {
+  console.error(`fortune-one-breath: ${reason}`);
   process.exit(1);
 }
 
-// 1. Load the shipped entry as raw bytes, so nothing is re-encoded.
-let raw;
-try {
-  raw = readFileSync(sourcePath);
-} catch (err) {
-  fail(`cannot read ${sourcePath}: ${err.code ?? err.message}`);
+function readSource(p: Paths): Buffer {
+  try {
+    return fs.readFileSync(p.source);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code ?? "unknown";
+    die(`no entry to write — cannot read ${p.source} (${code})`);
+  }
 }
 
-// 2. Decode as UTF-8 and check the gate. Invalid UTF-8 would be silently
-//    replaced by the decoder, so re-encode and compare to catch it: the
-//    gate requires real UTF-8 text, not a lossy approximation.
-const text = raw.toString("utf8");
-if (!Buffer.from(text, "utf8").equals(raw)) {
-  fail("entry.txt is not valid UTF-8");
+function decodeStrict(bytes: Buffer): string {
+  const decoded = bytes.toString("utf8");
+  // A decoder quietly swaps bad bytes for U+FFFD, so round-trip the
+  // text and compare: a mismatch means the file was not clean UTF-8.
+  if (!Buffer.from(decoded, "utf8").equals(bytes)) {
+    die("entry.txt is not valid UTF-8 text");
+  }
+  return decoded;
 }
 
-// A trailing line ending is part of the file on disk but not part of the
-// line itself, so it is set aside for the checks below and kept in the
-// bytes we write out.
-const line = text.replace(/\r?\n$/, "");
-const chars = [...line];
-
-if (chars.length < 1 || chars.length > MAX_CHARS) {
-  fail(`entry is ${chars.length} characters, must be 1 to ${MAX_CHARS}`);
-}
-if (line.trim().length === 0) {
-  fail("entry is only whitespace");
-}
-if (line.includes("\n") || line.includes("\r")) {
-  fail("entry must be a single line");
-}
-// A fortune is one sentence: exactly one terminal mark, at the end.
-if (!/[.!?]$/.test(line) || (line.match(/[.!?]/g) ?? []).length !== 1) {
-  fail("entry must be a single sentence ending in . ! or ?");
+function stripOneEnding(s: string): string {
+  if (s.endsWith("\r\n")) return s.slice(0, -2);
+  if (s.endsWith("\n") || s.endsWith("\r")) return s.slice(0, -1);
+  return s;
 }
 
-// 3. Write the entry out, creating the output directory if needed.
-mkdirSync(outDir, { recursive: true });
-writeFileSync(outPath, raw);
+function checkFortune(line: string): number {
+  const glyphs = Array.from(line);
+  const size = glyphs.length;
 
-// 4. Read the output back and confirm it matches byte for byte, and
-//    that the written file still passes the character gate.
-const written = readFileSync(outPath);
-if (!written.equals(raw)) {
-  fail("output file differs from entry.txt after writing");
-}
-if ([...written.toString("utf8").replace(/\r?\n$/, "")].length !== chars.length) {
-  fail("output file character count changed after writing");
+  if (size < 1) die("entry is empty, it must hold 1 to 80 characters");
+  if (size > LIMIT) die(`entry is ${size} characters, over the 80 limit`);
+  if (line.trim() === "") die("entry holds only whitespace");
+
+  for (const ch of line) {
+    if (ch === "\n" || ch === "\r") {
+      die("entry must sit on one line only");
+    }
+  }
+
+  // One sentence means: it closes with a single sentence-ender, and
+  // no other ender hides anywhere inside the line.
+  let endersSeen = 0;
+  for (const ch of glyphs) {
+    if (ENDERS.has(ch)) endersSeen += 1;
+  }
+  const last = glyphs[glyphs.length - 1];
+  if (!ENDERS.has(last) || endersSeen !== 1) {
+    die("entry must be one sentence ending in . ! or ?");
+  }
+  return size;
 }
 
-console.log(`wrote ${raw.length} bytes (${chars.length} characters) to ${outPath}`);
+function emit(p: Paths, bytes: Buffer, size: number): void {
+  fs.mkdirSync(p.targetDir, { recursive: true });
+  fs.writeFileSync(p.target, bytes);
+
+  const back = fs.readFileSync(p.target);
+  if (Buffer.compare(back, bytes) !== 0) {
+    die("output check failed: entry.txt on disk differs from the source");
+  }
+  console.log(
+    `fortune-one-breath: wrote ${bytes.length} bytes, ${size} characters -> ${p.target}`,
+  );
+}
+
+function run(): void {
+  const p = locate();
+  const bytes = readSource(p);
+  const decoded = decodeStrict(bytes);
+  const line = stripOneEnding(decoded);
+  const size = checkFortune(line);
+  emit(p, bytes, size);
+}
+
+run();
