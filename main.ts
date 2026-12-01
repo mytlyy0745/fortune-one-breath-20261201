@@ -23,7 +23,11 @@ type Paths = { source: string; targetDir: string; target: string };
 
 function locate(): Paths {
   const folder = path.dirname(fileURLToPath(import.meta.url));
-  const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? FALLBACK_OUT;
+  // An empty-string override is the same as no override: fall back
+  // to /output instead of trying to write into a nameless directory.
+  const rawOut = process.env.MAKEFUN_OUTPUT_DIR;
+  const targetDir =
+    rawOut !== undefined && rawOut.trim() !== "" ? rawOut : FALLBACK_OUT;
   return {
     source: path.join(folder, "entry.txt"),
     targetDir,
@@ -72,6 +76,15 @@ function checkFortune(line: string): number {
   for (const ch of line) {
     if (ch === "\n" || ch === "\r") {
       die("entry must sit on one line only");
+    }
+  }
+
+  // A fortune slip holds printable text only: stray control bytes
+  // (tabs, escapes, NUL and friends) have no place on the paper.
+  for (const ch of line) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) {
+      die("entry holds a control character");
     }
   }
 
